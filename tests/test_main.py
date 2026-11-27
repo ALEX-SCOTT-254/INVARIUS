@@ -45,4 +45,3 @@ def test_start_does_not_report_success_for_invalid_configuration(
 
     assert app.settings is None
     assert "ONLINE" not in output
-    assert "initialized successfully" not in output

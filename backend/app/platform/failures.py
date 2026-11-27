@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
+from typing import TypedDict, Unpack
 from uuid import uuid4
 
 from backend.app.core.errors import ValidationError
@@ -36,6 +37,31 @@ class FailureConfidence(StrEnum):
     MEDIUM = "medium"
     LOW = "low"
     UNRESOLVED = "unresolved"
+
+
+class FailureContext(TypedDict, total=False):
+    """Optional, explicitly typed context for failure records."""
+
+    failure_id: str
+    contract_version: str
+    detected_at: datetime
+
+    error_code: str | None
+
+    runtime_id: str | None
+    component_id: str | None
+    component_instance_id: str | None
+
+    operation_id: str | None
+    operation_type: str | None
+    correlation_id: str | None
+    parent_operation_id: str | None
+
+    evidence_references: tuple[str, ...]
+    provenance: tuple[str, ...]
+    related_failure_ids: tuple[str, ...]
+
+    confidence: FailureConfidence
 
 
 def _normalize_timestamp(value: datetime) -> datetime:
@@ -186,7 +212,7 @@ class FailureRecord:
         source: str,
         originating_boundary: str,
         safe_description: str,
-        **context: object,
+        **context: Unpack[FailureContext],
     ) -> FailureRecord:
         """Capture exception type without automatically exposing its message.
 

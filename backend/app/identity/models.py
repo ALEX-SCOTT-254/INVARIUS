@@ -32,6 +32,20 @@ class PrincipalType(StrEnum):
     AGENT = "agent"
 
 
+def _normalize_timestamp(value: object, field_name: str) -> datetime:
+    """Validate a timezone-aware timestamp and normalize it to UTC."""
+    if not isinstance(value, datetime):
+        raise TypeError(f"{field_name} must be a datetime")
+
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{field_name} must be timezone-aware")
+
+    try:
+        return value.astimezone(UTC)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"{field_name} cannot be represented in UTC") from exc
+
+
 @dataclass(frozen=True, slots=True)
 class Identity:
     """Stable identity record for an entity in INVARIUS."""
@@ -49,11 +63,8 @@ class Identity:
         if not isinstance(self.identity_type, IdentityType):
             raise TypeError("identity_type must be an IdentityType")
 
-        if not isinstance(self.created_at, datetime):
-            raise TypeError("created_at must be a datetime")
-
-        if self.created_at.tzinfo is None or self.created_at.utcoffset() is None:
-            raise ValueError("created_at must be timezone-aware")
+        created_at = _normalize_timestamp(self.created_at, "created_at")
+        object.__setattr__(self, "created_at", created_at)
 
         if not isinstance(self.provenance, str) or not self.provenance.strip():
             raise ValueError("provenance must be a non-empty string")
@@ -99,11 +110,8 @@ class Principal:
             if len(self.issuer) > 256:
                 raise ValueError("issuer must not exceed 256 characters")
 
-        if not isinstance(self.created_at, datetime):
-            raise TypeError("created_at must be a datetime")
-
-        if self.created_at.tzinfo is None or self.created_at.utcoffset() is None:
-            raise ValueError("created_at must be timezone-aware")
+        created_at = _normalize_timestamp(self.created_at, "created_at")
+        object.__setattr__(self, "created_at", created_at)
 
         if (
             self.principal_type
