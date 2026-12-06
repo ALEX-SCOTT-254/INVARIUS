@@ -36,13 +36,15 @@ from backend.app.platform.storage import (
     StorageError,
 )
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _TIMEOUT_DEFAULT_SECONDS = 5.0
 
 _METADATA_TABLE = "invarius_identity_account_schema"
 _IDENTITY_TABLE = "invarius_identities"
 _ACCOUNT_TABLE = "invarius_accounts"
 _EVENT_TABLE = "invarius_account_lifecycle_events"
+_CREDENTIAL_TABLE = "invarius_credentials"
+_CREDENTIAL_EVENT_TABLE = "invarius_credential_lifecycle_events"
 
 
 def _is_unique_index_set(value: object) -> TypeGuard[set[tuple[str, ...]]]:
@@ -211,6 +213,120 @@ CREATE TABLE invarius_account_lifecycle_events (
     )
 )
 """
+
+
+_CREDENTIAL_DDL = """
+CREATE TABLE invarius_credentials (
+    credential_id TEXT PRIMARY KEY NOT NULL,
+    principal_id TEXT NOT NULL,
+    secret_digest BLOB NOT NULL CHECK (length(secret_digest) = 32),
+    created_at TEXT NOT NULL,
+    expires_at TEXT,
+    revoked_at TEXT,
+    status TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
+    version INTEGER NOT NULL CHECK (version >= 1),
+
+    CHECK (expires_at IS NULL OR expires_at > created_at),
+    CHECK (revoked_at IS NULL OR revoked_at >= created_at),
+    CHECK (
+        (status = 'active' AND revoked_at IS NULL)
+        OR
+        (status = 'revoked' AND revoked_at IS NOT NULL)
+    )
+)
+"""
+
+_CREDENTIAL_EVENT_DDL = """
+CREATE TABLE invarius_credential_lifecycle_events (
+    event_id TEXT PRIMARY KEY NOT NULL,
+    credential_id TEXT NOT NULL,
+    principal_id TEXT NOT NULL,
+    occurred_at TEXT NOT NULL,
+    event_type TEXT NOT NULL
+        CHECK (event_type IN ('created', 'revoked', 'rotated')),
+    credential_version INTEGER NOT NULL CHECK (credential_version >= 1),
+    correlation_id TEXT,
+
+    UNIQUE (credential_id, credential_version),
+
+    FOREIGN KEY (credential_id)
+        REFERENCES invarius_credentials(credential_id)
+        ON UPDATE RESTRICT
+        ON DELETE RESTRICT
+)
+"""
+
+_CREDENTIAL_TRIGGER_DDLS = (
+    """
+    CREATE TRIGGER invarius_credential_immutable_fields
+    BEFORE UPDATE ON invarius_credentials
+    WHEN
+        NEW.credential_id != OLD.credential_id
+        OR NEW.principal_id != OLD.principal_id
+        OR NEW.secret_digest != OLD.secret_digest
+        OR NEW.created_at != OLD.created_at
+        OR NEW.expires_at IS NOT OLD.expires_at
+    BEGIN
+        SELECT RAISE(ABORT, 'credential identity and secret are immutable');
+    END
+    """,
+    """
+    CREATE TRIGGER invarius_credential_version_guard
+    BEFORE UPDATE ON invarius_credentials
+    WHEN
+        NEW.version != OLD.version + 1
+        OR OLD.status != 'active'
+        OR NEW.status != 'revoked'
+        OR NEW.revoked_at IS NULL
+    BEGIN
+        SELECT RAISE(ABORT, 'invalid credential lifecycle transition');
+    END
+    """,
+    """
+    CREATE TRIGGER invarius_credential_no_delete
+    BEFORE DELETE ON invarius_credentials
+    BEGIN
+        SELECT RAISE(ABORT, 'credentials cannot be deleted');
+    END
+    """,
+    """
+    CREATE TRIGGER invarius_credential_event_matches_record
+    BEFORE INSERT ON invarius_credential_lifecycle_events
+    WHEN NOT EXISTS (
+        SELECT 1
+        FROM invarius_credentials
+        WHERE credential_id = NEW.credential_id
+          AND principal_id = NEW.principal_id
+          AND version = NEW.credential_version
+          AND (
+              (NEW.event_type = 'created'
+                  AND NEW.credential_version = 1
+                  AND status = 'active')
+              OR
+              (NEW.event_type IN ('revoked', 'rotated')
+                  AND status = 'revoked'
+                  AND revoked_at = NEW.occurred_at)
+          )
+    )
+    BEGIN
+        SELECT RAISE(ABORT, 'credential event does not match credential state');
+    END
+    """,
+    """
+    CREATE TRIGGER invarius_credential_event_no_update
+    BEFORE UPDATE ON invarius_credential_lifecycle_events
+    BEGIN
+        SELECT RAISE(ABORT, 'credential lifecycle events are append-only');
+    END
+    """,
+    """
+    CREATE TRIGGER invarius_credential_event_no_delete
+    BEFORE DELETE ON invarius_credential_lifecycle_events
+    BEGIN
+        SELECT RAISE(ABORT, 'credential lifecycle events cannot be deleted');
+    END
+    """,
+)
 
 _TRIGGER_DDLS = (
     """
@@ -471,12 +587,17 @@ class _SQLiteIdentityAccountDatabase:
 
     @staticmethod
     def _initialize_schema(connection: sqlite3.Connection) -> None:
-        """Create a fresh schema or reject an incomplete existing schema."""
-        domain_tables = {
+        """Create a fresh v2 schema or safely migrate a validated v1 schema."""
+        core_tables = {
             _IDENTITY_TABLE,
             _ACCOUNT_TABLE,
             _EVENT_TABLE,
         }
+        credential_tables = {
+            _CREDENTIAL_TABLE,
+            _CREDENTIAL_EVENT_TABLE,
+        }
+        all_domain_tables = core_tables | credential_tables
 
         connection.execute("BEGIN IMMEDIATE")
 
@@ -493,28 +614,9 @@ class _SQLiteIdentityAccountDatabase:
             }
 
             metadata_exists = _METADATA_TABLE in existing_tables
-            existing_domain_tables = domain_tables.intersection(existing_tables)
+            existing_domain_tables = all_domain_tables.intersection(existing_tables)
 
-            if metadata_exists:
-                if existing_domain_tables != domain_tables:
-                    raise StorageBackendError(
-                        "The identity/account schema is incomplete; automatic repair is refused."
-                    )
-
-                metadata_rows = connection.execute(
-                    f"""
-                    SELECT schema_version
-                    FROM {_METADATA_TABLE}
-                    WHERE singleton_id = 1
-                    """
-                ).fetchall()
-
-                if len(metadata_rows) != 1 or metadata_rows[0]["schema_version"] != _SCHEMA_VERSION:
-                    raise StorageBackendError(
-                        "The identity/account schema metadata is missing or unsupported."
-                    )
-
-            else:
+            if not metadata_exists:
                 if existing_domain_tables:
                     raise StorageBackendError(
                         "Identity/account tables exist without schema metadata."
@@ -528,6 +630,12 @@ class _SQLiteIdentityAccountDatabase:
                 for trigger_ddl in _TRIGGER_DDLS:
                     connection.execute(trigger_ddl)
 
+                connection.execute(_CREDENTIAL_DDL)
+                connection.execute(_CREDENTIAL_EVENT_DDL)
+
+                for trigger_ddl in _CREDENTIAL_TRIGGER_DDLS:
+                    connection.execute(trigger_ddl)
+
                 connection.execute(
                     f"""
                     INSERT INTO {_METADATA_TABLE} (
@@ -537,6 +645,67 @@ class _SQLiteIdentityAccountDatabase:
                     """,
                     (_SCHEMA_VERSION,),
                 )
+
+            else:
+                if not core_tables.issubset(existing_domain_tables):
+                    raise StorageBackendError(
+                        "The identity/account schema is incomplete; automatic repair is refused."
+                    )
+
+                metadata_rows = connection.execute(
+                    f"""
+                    SELECT schema_version
+                    FROM {_METADATA_TABLE}
+                    WHERE singleton_id = 1
+                    """
+                ).fetchall()
+
+                if len(metadata_rows) != 1:
+                    raise StorageBackendError(
+                        "The identity/account schema metadata is missing or unsupported."
+                    )
+
+                schema_version = metadata_rows[0]["schema_version"]
+
+                if schema_version == 1:
+                    if credential_tables.intersection(existing_tables):
+                        raise StorageBackendError(
+                            "The v1 schema contains unexpected credential tables."
+                        )
+
+                    # Validate the complete old schema before changing it.
+                    _SQLiteIdentityAccountDatabase._validate_schema(
+                        connection,
+                        expected_schema_version=1,
+                        include_credentials=False,
+                    )
+
+                    # DDL and metadata update are part of this transaction.
+                    connection.execute(_CREDENTIAL_DDL)
+                    connection.execute(_CREDENTIAL_EVENT_DDL)
+
+                    for trigger_ddl in _CREDENTIAL_TRIGGER_DDLS:
+                        connection.execute(trigger_ddl)
+
+                    connection.execute(
+                        f"""
+                        UPDATE {_METADATA_TABLE}
+                        SET schema_version = ?
+                        WHERE singleton_id = 1
+                        """,
+                        (_SCHEMA_VERSION,),
+                    )
+
+                elif schema_version == _SCHEMA_VERSION:
+                    if existing_domain_tables != all_domain_tables:
+                        raise StorageBackendError(
+                            "The v2 identity/account schema is incomplete; "
+                            "automatic repair is refused."
+                        )
+                else:
+                    raise StorageBackendError(
+                        "The identity/account schema metadata is missing or unsupported."
+                    )
 
             connection.execute("COMMIT")
 
@@ -553,7 +722,12 @@ class _SQLiteIdentityAccountDatabase:
             raise
 
     @staticmethod
-    def _validate_schema(connection: sqlite3.Connection) -> None:
+    def _validate_schema(
+        connection: sqlite3.Connection,
+        *,
+        expected_schema_version: int = _SCHEMA_VERSION,
+        include_credentials: bool = True,
+    ) -> None:
         """Validate schema definitions, triggers, keys, and foreign keys."""
         expected_tables = {
             _METADATA_TABLE: _METADATA_DDL,
@@ -561,12 +735,46 @@ class _SQLiteIdentityAccountDatabase:
             _ACCOUNT_TABLE: _ACCOUNT_DDL,
             _EVENT_TABLE: _EVENT_DDL,
         }
-        managed_tables = (
+        managed_tables = [
             _METADATA_TABLE,
             _IDENTITY_TABLE,
             _ACCOUNT_TABLE,
             _EVENT_TABLE,
-        )
+        ]
+        trigger_ddls = list(_TRIGGER_DDLS)
+
+        expected_unique_indexes: dict[str, object] = {
+            _METADATA_TABLE: set(),
+            _IDENTITY_TABLE: {("identity_id",)},
+            _ACCOUNT_TABLE: {
+                ("account_id",),
+                ("identity_id",),
+                ("account_id", "identity_id"),
+            },
+            _EVENT_TABLE: {
+                ("event_id",),
+                ("account_id", "account_version"),
+            },
+        }
+
+        if include_credentials:
+            expected_tables.update(
+                {
+                    _CREDENTIAL_TABLE: _CREDENTIAL_DDL,
+                    _CREDENTIAL_EVENT_TABLE: _CREDENTIAL_EVENT_DDL,
+                }
+            )
+            managed_tables.extend([_CREDENTIAL_TABLE, _CREDENTIAL_EVENT_TABLE])
+            trigger_ddls.extend(_CREDENTIAL_TRIGGER_DDLS)
+            expected_unique_indexes.update(
+                {
+                    _CREDENTIAL_TABLE: {("credential_id",)},
+                    _CREDENTIAL_EVENT_TABLE: {
+                        ("event_id",),
+                        ("credential_id", "credential_version"),
+                    },
+                }
+            )
 
         try:
             for table_name, expected_sql in expected_tables.items():
@@ -584,7 +792,7 @@ class _SQLiteIdentityAccountDatabase:
                         f"The existing {table_name} table has an incompatible definition."
                     )
 
-            expected_trigger_names = {trigger_ddl.split()[2] for trigger_ddl in _TRIGGER_DDLS}
+            expected_trigger_names = {trigger_ddl.split()[2] for trigger_ddl in trigger_ddls}
             placeholders = ", ".join("?" for _ in managed_tables)
             actual_triggers = connection.execute(
                 f"""
@@ -593,7 +801,7 @@ class _SQLiteIdentityAccountDatabase:
                 WHERE type = 'trigger'
                   AND tbl_name IN ({placeholders})
                 """,
-                managed_tables,
+                tuple(managed_tables),
             ).fetchall()
 
             unexpected_triggers = {
@@ -603,9 +811,8 @@ class _SQLiteIdentityAccountDatabase:
                 names = ", ".join(sorted(unexpected_triggers))
                 raise StorageBackendError(f"Unexpected triggers exist on managed tables: {names}.")
 
-            for trigger_ddl in _TRIGGER_DDLS:
+            for trigger_ddl in trigger_ddls:
                 trigger_name = trigger_ddl.split()[2]
-
                 row = connection.execute(
                     """
                     SELECT sql
@@ -628,7 +835,7 @@ class _SQLiteIdentityAccountDatabase:
                 """
             ).fetchall()
 
-            if len(metadata) != 1 or metadata[0]["schema_version"] != _SCHEMA_VERSION:
+            if len(metadata) != 1 or metadata[0]["schema_version"] != expected_schema_version:
                 raise StorageBackendError("The identity/account schema metadata is invalid.")
 
             foreign_key_violations = connection.execute("PRAGMA foreign_key_check").fetchall()
@@ -637,20 +844,6 @@ class _SQLiteIdentityAccountDatabase:
                 raise StorageBackendError(
                     "The identity/account database contains foreign-key violations."
                 )
-
-            expected_unique_indexes: dict[str, object] = {
-                _METADATA_TABLE: set(),
-                _IDENTITY_TABLE: {("identity_id",)},
-                _ACCOUNT_TABLE: {
-                    ("account_id",),
-                    ("identity_id",),
-                    ("account_id", "identity_id"),
-                },
-                _EVENT_TABLE: {
-                    ("event_id",),
-                    ("account_id", "account_version"),
-                },
-            }
 
             for table_name, expected_indexes in expected_unique_indexes.items():
                 if not _is_unique_index_set(expected_indexes):
@@ -1342,6 +1535,12 @@ class SQLiteIdentityAccountRepository:
         )
         self.identities = SQLiteIdentityRepository(self._database)
         self.accounts = SQLiteAccountRepository(self._database)
+
+        from backend.app.platform.sqlite_credential_repository import (
+            SQLiteCredentialRepository,
+        )
+
+        self.credentials = SQLiteCredentialRepository(self._database)
 
     def close(self) -> None:
         """Close the shared database connection."""

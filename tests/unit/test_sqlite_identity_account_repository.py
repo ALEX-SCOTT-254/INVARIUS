@@ -662,3 +662,385 @@ def test_repository_rejects_missing_parent_directory(tmp_path):
 
     with pytest.raises(StorageBackendError):
         SQLiteIdentityAccountRepository(missing_path)
+
+
+def downgrade_test_database_to_v1(database_path):
+    """Convert a test v2 database into its equivalent valid v1 schema."""
+    connection = sqlite3.connect(database_path)
+    try:
+        credential_tables = (
+            "invarius_credential_lifecycle_events",
+            "invarius_credentials",
+        )
+
+        for table_name in credential_tables:
+            triggers = connection.execute(
+                """
+                SELECT name
+                FROM sqlite_master
+                WHERE type = 'trigger' AND tbl_name = ?
+                """,
+                (table_name,),
+            ).fetchall()
+
+            for (trigger_name,) in triggers:
+                quoted_name = '"' + trigger_name.replace('"', '""') + '"'
+                connection.execute(f"DROP TRIGGER {quoted_name}")
+
+        for table_name in credential_tables:
+            connection.execute(f"DROP TABLE {table_name}")
+
+        connection.execute(
+            """
+            UPDATE invarius_identity_account_schema
+            SET schema_version = 1
+            WHERE singleton_id = 1
+            """
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def test_fresh_database_creates_and_validates_credential_schema_v2(tmp_path):
+    database_path = tmp_path / "fresh-credential-schema.sqlite3"
+
+    repository = SQLiteIdentityAccountRepository(database_path)
+    try:
+        connection = repository._database.connection_or_raise()
+
+        version = connection.execute(
+            """
+            SELECT schema_version
+            FROM invarius_identity_account_schema
+            WHERE singleton_id = 1
+            """
+        ).fetchone()["schema_version"]
+
+        tables = {
+            row["name"]
+            for row in connection.execute(
+                """
+                SELECT name
+                FROM sqlite_master
+                WHERE type = 'table'
+                """
+            ).fetchall()
+        }
+
+        assert version == 2
+        assert "invarius_credentials" in tables
+        assert "invarius_credential_lifecycle_events" in tables
+
+        repository._database._validate_schema(connection)
+    finally:
+        repository.close()
+
+
+def test_valid_v1_database_migrates_to_v2_without_losing_data(tmp_path):
+    database_path = tmp_path / "identity-account-v1.sqlite3"
+
+    repository = SQLiteIdentityAccountRepository(database_path)
+    identity = make_identity()
+    repository.identities.create(identity)
+    account = make_account(identity.identity_id)
+    repository.accounts.create(account)
+    repository.close()
+
+    downgrade_test_database_to_v1(database_path)
+
+    migrated = SQLiteIdentityAccountRepository(database_path)
+    try:
+        assert migrated.identities.get(identity.identity_id) == identity
+        assert migrated.accounts.get(account.account_id) == account
+
+        connection = migrated._database.connection_or_raise()
+        version = connection.execute(
+            """
+            SELECT schema_version
+            FROM invarius_identity_account_schema
+            WHERE singleton_id = 1
+            """
+        ).fetchone()["schema_version"]
+
+        assert version == 2
+        migrated._database._validate_schema(connection)
+    finally:
+        migrated.close()
+
+
+def test_invalid_v1_schema_is_rejected_without_partial_migration(tmp_path):
+    database_path = tmp_path / "invalid-identity-account-v1.sqlite3"
+
+    repository = SQLiteIdentityAccountRepository(database_path)
+    repository.close()
+
+    downgrade_test_database_to_v1(database_path)
+
+    connection = sqlite3.connect(database_path)
+    try:
+        connection.execute("DROP TRIGGER invarius_identity_no_update")
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(StorageBackendError):
+        SQLiteIdentityAccountRepository(database_path)
+
+    connection = sqlite3.connect(database_path)
+    try:
+        version = connection.execute(
+            """
+            SELECT schema_version
+            FROM invarius_identity_account_schema
+            WHERE singleton_id = 1
+            """
+        ).fetchone()[0]
+
+        tables = {
+            row[0]
+            for row in connection.execute(
+                """
+                SELECT name
+                FROM sqlite_master
+                WHERE type = 'table'
+                """
+            ).fetchall()
+        }
+
+        assert version == 1
+        assert "invarius_credentials" not in tables
+        assert "invarius_credential_lifecycle_events" not in tables
+    finally:
+        connection.close()
+
+
+def insert_test_credential(connection):
+    """Insert a minimal active credential directly into the SQLite schema."""
+    credential_id = str(uuid4())
+    principal_id = str(uuid4())
+    created_at = "2026-01-01T00:00:00+00:00"
+    expires_at = "2027-01-01T00:00:00+00:00"
+    digest = bytes(range(32))
+
+    connection.execute(
+        """
+        INSERT INTO invarius_credentials (
+            credential_id,
+            principal_id,
+            secret_digest,
+            created_at,
+            expires_at,
+            revoked_at,
+            status,
+            version
+        )
+        VALUES (?, ?, ?, ?, ?, NULL, 'active', 1)
+        """,
+        (
+            credential_id,
+            principal_id,
+            digest,
+            created_at,
+            expires_at,
+        ),
+    )
+    return credential_id, principal_id, created_at, expires_at, digest
+
+
+@pytest.mark.parametrize(
+    ("column", "replacement"),
+    [
+        ("credential_id", str(uuid4())),
+        ("principal_id", str(uuid4())),
+        ("secret_digest", bytes(reversed(range(32)))),
+        ("created_at", "2026-01-02T00:00:00+00:00"),
+        ("expires_at", "2027-01-02T00:00:00+00:00"),
+    ],
+)
+def test_credential_identity_and_secret_fields_are_immutable(
+    repositories,
+    column,
+    replacement,
+):
+    connection = repositories._database.connection_or_raise()
+    credential_id, *_ = insert_test_credential(connection)
+
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            f"UPDATE invarius_credentials SET {column} = ? WHERE credential_id = ?",
+            (replacement, credential_id),
+        )
+
+    row = connection.execute(
+        """
+        SELECT credential_id, principal_id, secret_digest,
+               created_at, expires_at
+        FROM invarius_credentials
+        WHERE credential_id = ?
+        """,
+        (credential_id,),
+    ).fetchone()
+
+    assert row["credential_id"] == credential_id
+    assert row["secret_digest"] == bytes(range(32))
+
+
+def test_credential_lifecycle_allows_only_active_to_revoked_transition(
+    repositories,
+):
+    connection = repositories._database.connection_or_raise()
+    credential_id, *_ = insert_test_credential(connection)
+
+    invalid_transitions = [
+        ("active", None, 2),
+        ("revoked", "2026-01-02T00:00:00+00:00", 1),
+        ("revoked", "2026-01-02T00:00:00+00:00", 3),
+    ]
+
+    for status, revoked_at, version in invalid_transitions:
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                """
+                UPDATE invarius_credentials
+                SET status = ?, revoked_at = ?, version = ?
+                WHERE credential_id = ?
+                """,
+                (status, revoked_at, version, credential_id),
+            )
+
+    revoked_at = "2026-01-02T00:00:00+00:00"
+    connection.execute(
+        """
+        UPDATE invarius_credentials
+        SET status = 'revoked', revoked_at = ?, version = 2
+        WHERE credential_id = ?
+        """,
+        (revoked_at, credential_id),
+    )
+
+    row = connection.execute(
+        """
+        SELECT status, revoked_at, version
+        FROM invarius_credentials
+        WHERE credential_id = ?
+        """,
+        (credential_id,),
+    ).fetchone()
+
+    assert row["status"] == "revoked"
+    assert row["revoked_at"] == revoked_at
+    assert row["version"] == 2
+
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            "DELETE FROM invarius_credentials WHERE credential_id = ?",
+            (credential_id,),
+        )
+
+
+def test_credential_lifecycle_events_must_match_record_and_are_append_only(
+    repositories,
+):
+    connection = repositories._database.connection_or_raise()
+    credential_id, principal_id, *_ = insert_test_credential(connection)
+
+    def insert_event(
+        *,
+        event_id,
+        event_principal_id=principal_id,
+        occurred_at="2026-01-01T00:00:00+00:00",
+        event_type="created",
+        version=1,
+    ):
+        connection.execute(
+            """
+            INSERT INTO invarius_credential_lifecycle_events (
+                event_id,
+                credential_id,
+                principal_id,
+                occurred_at,
+                event_type,
+                credential_version,
+                correlation_id
+            )
+            VALUES (?, ?, ?, ?, ?, ?, NULL)
+            """,
+            (
+                str(event_id),
+                credential_id,
+                event_principal_id,
+                occurred_at,
+                event_type,
+                version,
+            ),
+        )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_event(
+            event_id=uuid4(),
+            event_principal_id=str(uuid4()),
+        )
+
+    created_event_id = uuid4()
+    insert_event(event_id=created_event_id)
+
+    revoked_at = "2026-01-02T00:00:00+00:00"
+    connection.execute(
+        """
+        UPDATE invarius_credentials
+        SET status = 'revoked', revoked_at = ?, version = 2
+        WHERE credential_id = ?
+        """,
+        (revoked_at, credential_id),
+    )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_event(
+            event_id=uuid4(),
+            occurred_at="2026-01-03T00:00:00+00:00",
+            event_type="revoked",
+            version=2,
+        )
+
+    revoked_event_id = uuid4()
+    insert_event(
+        event_id=revoked_event_id,
+        occurred_at=revoked_at,
+        event_type="revoked",
+        version=2,
+    )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            """
+            UPDATE invarius_credential_lifecycle_events
+            SET event_type = 'rotated'
+            WHERE event_id = ?
+            """,
+            (str(created_event_id),),
+        )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            """
+            DELETE FROM invarius_credential_lifecycle_events
+            WHERE event_id = ?
+            """,
+            (str(revoked_event_id),),
+        )
+
+    events = connection.execute(
+        """
+        SELECT event_type, credential_version
+        FROM invarius_credential_lifecycle_events
+        WHERE credential_id = ?
+        ORDER BY credential_version
+        """,
+        (credential_id,),
+    ).fetchall()
+
+    assert [(row["event_type"], row["credential_version"]) for row in events] == [
+        ("created", 1),
+        ("revoked", 2),
+    ]
